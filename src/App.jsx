@@ -37,6 +37,8 @@ function uid() { return crypto.randomUUID(); }
 function fmt(n) { return "$" + Number(n || 0).toFixed(2); }
 function fmtKm(n) { return Number(n || 0).toFixed(0) + " km"; }
 function fmtRate(n) { return "$" + Number(n || 0).toFixed(3) + "/km"; }
+function receivedOf(w) { return w.paid ? Number(w.amount || 0) : Math.min(Number(w.amount || 0), Number(w.paid_amount || 0)); }
+function owedOf(w) { return w.paid ? 0 : Math.max(0, Number(w.amount || 0) - Number(w.paid_amount || 0)); }
 function today() { return new Date().toISOString().slice(0, 10); }
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
@@ -131,8 +133,8 @@ function incomeProjection(cars, weeks) {
     const first = cw.reduce((m, w) => (w.week_start < m ? w.week_start : m), cw[0].week_start);
     const weeksElapsed = Math.max(1, Math.floor(dayDiff(first, t) / 7));
     const projected = weeksElapsed * rate;
-    const received = cw.filter(w => w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
-    const unpaid = cw.filter(w => !w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
+    const received = cw.reduce((s, w) => s + receivedOf(w), 0);
+    const unpaid = cw.reduce((s, w) => s + owedOf(w), 0);
     const short = cw.reduce((s, w) => s + Math.max(0, rate - Number(w.amount || 0)), 0);
     const missing = Math.max(0, projected - received - unpaid - short);
     return { car, rate, first, weeksElapsed, projected, received, unpaid, short, missing, pct: projected ? received / projected : 0 };
@@ -604,6 +606,17 @@ function WeekForm({ wForm, setWForm, cars, editingWeekId, activeDay, setActiveDa
           </div>
         </div>
       </div>
+      {wForm.paid ? (
+        <div style={{ marginBottom: 12 }}>
+          <label style={S.label}>Paid on (optional — leave blank if on time)</label>
+          <input type="date" style={S.input} value={wForm.paidOn || ""} onChange={e => setWForm(f => ({ ...f, paidOn: e.target.value }))} />
+        </div>
+      ) : (
+        <div style={{ marginBottom: 12 }}>
+          <label style={S.label}>Received so far (optional — for part-payments)</label>
+          <input type="number" style={S.input} placeholder="0" value={wForm.paidAmount || ""} onChange={e => setWForm(f => ({ ...f, paidAmount: e.target.value }))} />
+        </div>
+      )}
 
       <div style={{ marginBottom: 14 }}>
         <label style={S.label}>Notes (optional)</label>
@@ -1138,13 +1151,13 @@ function Dashboard({ cars, weeks, costs, incidents, docs, movements, allAlerts, 
     const cw = monthWeeks.filter(w => w.car_id === car.id);
     const cc = monthCosts.filter(c => c.car_id === car.id);
     const totalKm       = cw.reduce((s, w) => s + Number(w.km || 0), 0);
-    const totalReceived = cw.filter(w => w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
+    const totalReceived = cw.reduce((s, w) => s + receivedOf(w), 0);
     const totalCosts    = cc.reduce((s, c) => s + Number(c.amount || 0), 0);
     const net           = totalReceived - totalCosts;
     const perKm         = totalKm > 0 ? totalReceived / totalKm : 0;
     const avgWeeklyKm   = cw.length > 0 ? totalKm / cw.length : 0;
     const unpaidCount   = cw.filter(w => !w.paid).length;
-    const unpaidAmt     = cw.filter(w => !w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
+    const unpaidAmt     = cw.reduce((s, w) => s + owedOf(w), 0);
     return { car, totalKm, totalReceived, totalCosts, net, perKm, avgWeeklyKm, unpaidCount, unpaidAmt, weekCount: cw.length, costCount: cc.length };
   }), [cars, monthWeeks, monthCosts]);
 
@@ -1245,7 +1258,7 @@ function Dashboard({ cars, weeks, costs, incidents, docs, movements, allAlerts, 
     return allMonths.map(mk => {
       const mw = weeks.filter(w => monthKey(w.week_start) === mk);
       const mc = costs.filter(c => monthKey(c.date) === mk);
-      const rec = mw.filter(w => w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
+      const rec = mw.reduce((s, w) => s + receivedOf(w), 0);
       const cost = mc.reduce((s, c) => s + Number(c.amount || 0), 0);
       const net = rec - cost;
       const highCostCar = (() => {
@@ -1433,7 +1446,7 @@ function Dashboard({ cars, weeks, costs, incidents, docs, movements, allAlerts, 
 
       {/* Cash Position Card — links to Cash tab */}
       {(() => {
-        const totalIn    = weeks.filter(w => w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
+        const totalIn    = weeks.reduce((s, w) => s + receivedOf(w), 0);
         const totalOut   = costs.reduce((s, c) => s + Number(c.amount || 0), 0)
                          + incidents.filter(i => !i.insurance_covered).reduce((s, i) => s + Number(i.repair_amount || i.quotation_amount || 0), 0);
         const totalMoved = (movements || []).filter(m => !m.repaid).reduce((s, m) => s + Number(m.amount || 0), 0);
@@ -1793,7 +1806,7 @@ function Weekly({
               const notesParts = (w.notes || "").split(" · ");
               const paidBtn = (
                 <button onClick={() => togglePaid(w.id, w.paid)} style={{ background: w.paid ? C.green + "22" : C.amber + "22", color: w.paid ? C.green : C.amber, border: "none", borderRadius: 6, padding: "3px 10px", fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
-                  {w.paid ? "✓ Paid" : "Pending"}
+                  {w.paid ? "✓ Paid" : Number(w.paid_amount) > 0 ? "Part · " + fmt(owedOf(w)) + " due" : "Pending"}
                 </button>
               );
               const editDelBtns = (
@@ -1871,7 +1884,7 @@ function Weekly({
           </tbody>
           {filtered.length > 0 && (() => {
             const tk = filtered.reduce((s, w) => s + Number(w.km), 0);
-            const ta = filtered.filter(w => w.paid).reduce((s, w) => s + Number(w.amount), 0);
+            const ta = filtered.reduce((s, w) => s + receivedOf(w), 0);
             const colSpanExtra = isHaulage ? 8 : (isKombi || isBus) ? 7 : 8;
             return (
               <tfoot>
@@ -1908,7 +1921,7 @@ function Analytics({ cars, weeks, costs, incidents, docs, setView }) {
     const cc = costs.filter(c => c.car_id === car.id);
     const first = cw.reduce((m, w) => (w.week_start < m ? w.week_start : m), cw[0].week_start);
     const wksElapsed = Math.max(1, dayDiff(first, t) / 7);
-    const received = cw.filter(w => w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
+    const received = cw.reduce((s, w) => s + receivedOf(w), 0);
     const km = cw.reduce((s, w) => s + Number(w.km || 0), 0);
     const buckets = {};
     cc.forEach(c => { const b = costBucket(c); buckets[b] = (buckets[b] || 0) + Number(c.amount || 0); });
@@ -2006,7 +2019,6 @@ function Analytics({ cars, weeks, costs, incidents, docs, setView }) {
     const add = (sev, title, body, action, carId) => out.push({ sev, title, body, action, carId });
     const rankOf = { head: -1, red: 0, amber: 1, info: 2, good: 3 };
     const isLate = w => /late|pending/i.test(w.notes || "");
-    const owedOf = w => { const m = /pending\s*\$?\s*(\d+(?:\.\d+)?)/i.exec(w.notes || ""); return m ? Number(m[1]) : Number(w.amount || 0); };
     const wkKmOf = cw => { const r = cw.slice(0, 8); return r.length ? Math.max(100, r.reduce((s, w) => s + Number(w.km || 0), 0) / r.length) : 600; };
     const fleetNetPerWeek = perCar.reduce((s, p) => s + p.netPerWeek, 0);
     const fleetRate = perCar.reduce((s, p) => s + p.rate, 0);
@@ -2058,6 +2070,14 @@ function Analytics({ cars, weeks, costs, incidents, docs, setView }) {
         if (lateN >= 3) add("amber", `${car.name}'s driver paid late or part-paid in ${lateN} of the last ${last8.length} weeks`,
           "A pattern, not a one-off. Late weeks are where income goes missing from the records and where arguments start.", "Set one fixed cash day and time and stick to it; a written warning has more weight when it cites the pattern.", car.id);
         else if (lateN === 0) add("good", `${car.name} has paid cleanly for ${last8.length} weeks straight`, "No late or pending notes on any recent week.", null, car.id);
+      }
+
+      // Measured lateness (only weeks entered with a "Paid on" date)
+      const lag = cw.filter(w => w.paid && w.paid_on && w.week_end).slice(0, 8).map(w => Math.max(0, dayDiff(w.week_end, w.paid_on)));
+      if (lag.length >= 3) {
+        const avgLag = lag.reduce((a, b) => a + b, 0) / lag.length;
+        if (avgLag >= 2) add("amber", `${car.name} pays on average ${avgLag.toFixed(1)} days after the week ends (last ${lag.length} dated weeks)`,
+          `Slowest: ${Math.max(...lag)} days. Every day of delay is money you are fronting for costs.`, "Agree a fixed cash day and hold to it.", car.id);
       }
 
       // Mileage trend
@@ -2679,11 +2699,11 @@ function MonthlyCashFlow({ weeks, costs, docs, incidents, movements, markRepaid,
       if (!map[key]) map[key] = { key, in: 0, out: 0, moved: 0, incomeItems: [], costItems: [], movementItems: [] };
     };
 
-    weeks.filter(w => w.paid).forEach(w => {
+    weeks.filter(w => receivedOf(w) > 0).forEach(w => {
       const k = monthKey(w.week_start);
       ensure(k);
-      map[k].in += Number(w.amount || 0);
-      map[k].incomeItems.push({ label: w.notes ? w.notes.split(" · ")[0] : "Income", amount: Number(w.amount || 0) });
+      map[k].in += receivedOf(w);
+      map[k].incomeItems.push({ label: w.notes ? w.notes.split(" · ")[0] : "Income", amount: receivedOf(w) });
     });
 
     costs.forEach(c => {
@@ -2819,7 +2839,7 @@ function CashLedger({ weeks, costs, docs, incidents, movements, setMovements, sy
   const [saving, setSaving] = useState(false);
 
   // ── Totals pulled from other tabs ──
-  const totalIn    = weeks.filter(w => w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
+  const totalIn    = weeks.reduce((s, w) => s + receivedOf(w), 0);
   const totalCosts = costs.reduce((s, c) => s + Number(c.amount || 0), 0);
   const totalRepairs = incidents.filter(i => !i.insurance_covered).reduce((s, i) => s + Number(i.repair_amount || i.quotation_amount || 0), 0);
   const totalOut   = totalCosts + totalRepairs;
@@ -2831,7 +2851,7 @@ function CashLedger({ weeks, costs, docs, incidents, movements, setMovements, sy
   // ── Unified transaction list ──
   const transactions = useMemo(() => {
     const list = [];
-    weeks.filter(w => w.paid).forEach(w => list.push({ date: w.week_start, label: "Week income", sub: "", amount: Number(w.amount || 0), dir: "in", color: C.green, source: "weekly" }));
+    weeks.filter(w => receivedOf(w) > 0).forEach(w => list.push({ date: w.week_start, label: "Week income", sub: w.paid ? "" : "part-paid", amount: receivedOf(w), dir: "in", color: C.green, source: "weekly" }));
     costs.forEach(c => list.push({ date: c.date, label: c.category || "Cost", sub: c.notes || "", amount: -Number(c.amount || 0), dir: "out", color: C.red, source: "costs" }));
     incidents.filter(i => !i.insurance_covered && (i.repair_amount || i.quotation_amount)).forEach(i => list.push({ date: i.date, label: "Repair: " + (i.description || "incident"), sub: i.repair_shop || "", amount: -Number(i.repair_amount || i.quotation_amount), dir: "out", color: C.red, source: "incidents" }));
     movements.forEach(m => list.push({ date: m.date, label: MOVEMENT_LABELS[m.type] + ": " + m.description, sub: m.repaid ? "✓ Repaid" + (m.repaid_date ? " " + m.repaid_date : "") : "Outstanding", amount: m.repaid ? 0 : -Number(m.amount), dir: "move", color: m.repaid ? C.green : C.amber, source: "movements", id: m.id, repaid: m.repaid }));
@@ -3101,13 +3121,13 @@ function AppInner({ session }) {
     const cw = weeks.filter(w => w.car_id === car.id);
     const cc = allCosts.filter(c => c.car_id === car.id);
     const totalKm       = cw.reduce((s, w) => s + Number(w.km || 0), 0);
-    const totalReceived = cw.filter(w => w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
+    const totalReceived = cw.reduce((s, w) => s + receivedOf(w), 0);
     const totalCosts    = cc.reduce((s, c) => s + Number(c.amount || 0), 0);
     const net           = totalReceived - totalCosts;
     const perKm         = totalKm > 0 ? totalReceived / totalKm : 0;
     const avgWeeklyKm   = cw.length > 0 ? totalKm / cw.length : 0;
     const unpaidCount   = cw.filter(w => !w.paid).length;
-    const unpaidAmt     = cw.filter(w => !w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
+    const unpaidAmt     = cw.reduce((s, w) => s + owedOf(w), 0);
     return { car, totalKm, totalReceived, totalCosts, net, perKm, avgWeeklyKm, unpaidCount, unpaidAmt };
   }), [cars, weeks, allCosts]);
 
@@ -3184,7 +3204,7 @@ function AppInner({ session }) {
     const dailyKmToStore = wForm.entryMode === "total" ? null : wForm.days;
 
     if (editingWeekId) {
-      const updates = { car_id: wForm.carId, week_start: wForm.weekStart, week_end: wForm.weekEnd, km: totalKm, daily_km: dailyKmToStore, amount: Number(wForm.amount), paid: wForm.paid, notes: wForm.notes };
+      const updates = { car_id: wForm.carId, week_start: wForm.weekStart, week_end: wForm.weekEnd, km: totalKm, daily_km: dailyKmToStore, amount: Number(wForm.amount), paid: wForm.paid, notes: wForm.notes, paid_on: wForm.paid && wForm.paidOn ? wForm.paidOn : null, paid_amount: !wForm.paid && wForm.paidAmount ? Number(wForm.paidAmount) : null };
       const { data, error } = await supabase.from("weeks").update(updates).eq("id", editingWeekId).select().single();
       if (!error) {
         setWeeks(w => w.map(x => x.id === editingWeekId ? data : x));
@@ -3192,7 +3212,7 @@ function AppInner({ session }) {
         setShowW(false); setWForm(blankDaily()); setActiveDay(null); setEditingWeekId(null);
       } else toast_("Error saving — check connection");
     } else {
-      const row = { car_id: wForm.carId, user_id: userId, week_start: wForm.weekStart, week_end: wForm.weekEnd, km: totalKm, daily_km: dailyKmToStore, amount: Number(wForm.amount), paid: wForm.paid, notes: wForm.notes };
+      const row = { car_id: wForm.carId, user_id: userId, week_start: wForm.weekStart, week_end: wForm.weekEnd, km: totalKm, daily_km: dailyKmToStore, amount: Number(wForm.amount), paid: wForm.paid, notes: wForm.notes, paid_on: wForm.paid && wForm.paidOn ? wForm.paidOn : null, paid_amount: !wForm.paid && wForm.paidAmount ? Number(wForm.paidAmount) : null };
       const { data, error } = await supabase.from("weeks").insert(row).select().single();
       if (!error) { setWeeks(w => [data, ...w]); toast_(`✓ Week logged — ${totalKm.toFixed(0)} km`); setShowW(false); setWForm(blankDaily()); setActiveDay(null); }
       else toast_("Error saving — check connection");
@@ -3212,6 +3232,8 @@ function AppInner({ session }) {
       days: hasDailyBreakdown ? week.daily_km.map(String) : Array(7).fill(""),
       amount: String(week.amount),
       paid: week.paid,
+      paidOn: week.paid_on || "",
+      paidAmount: week.paid_amount != null ? String(week.paid_amount) : "",
       notes: week.notes || "",
     });
     setShowW(true);
@@ -3534,8 +3556,9 @@ function AppInner({ session }) {
   }
 
   async function togglePaid(id, current) {
-    const { error } = await supabase.from("weeks").update({ paid: !current }).eq("id", id);
-    if (!error) setWeeks(w => w.map(x => x.id === id ? { ...x, paid: !current } : x));
+    const patch = { paid: !current, paid_amount: null, paid_on: !current ? today() : null };
+    const { error } = await supabase.from("weeks").update(patch).eq("id", id);
+    if (!error) setWeeks(w => w.map(x => x.id === id ? { ...x, ...patch } : x));
   }
 
   async function markDone(carId, alertId) {
