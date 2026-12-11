@@ -1999,16 +1999,170 @@ function Analytics({ cars, weeks, costs, incidents, docs, setView }) {
 
   const pctStr = n => (n * 100).toFixed(0) + "%";
   const money = n => (n < 0 ? "−" : "") + fmt(Math.abs(n));
+  // ── Plain-language findings, generated from the live data ──
+  const [showAllFindings, setShowAllFindings] = useState(false);
+  const findings = useMemo(() => {
+    const out = [];
+    const add = (sev, title, body, action, carId) => out.push({ sev, title, body, action, carId });
+    const rankOf = { head: -1, red: 0, amber: 1, info: 2, good: 3 };
+    const isLate = w => /late|pending/i.test(w.notes || "");
+    const owedOf = w => { const m = /pending\s*\$?\s*(\d+(?:\.\d+)?)/i.exec(w.notes || ""); return m ? Number(m[1]) : Number(w.amount || 0); };
+    const wkKmOf = cw => { const r = cw.slice(0, 8); return r.length ? Math.max(100, r.reduce((s, w) => s + Number(w.km || 0), 0) / r.length) : 600; };
+    const fleetNetPerWeek = perCar.reduce((s, p) => s + p.netPerWeek, 0);
+    const fleetRate = perCar.reduce((s, p) => s + p.rate, 0);
+    const fcNet = fcIncome - fcPlanned - fcBuffer;
+
+    // Bottom line
+    add("head", `Running the fleet nets about ${fmt(fleetNetPerWeek)} a week (≈ ${fmt(fleetNetPerWeek * 52 / 12)} a month)`,
+      `That is after every cost on record, against ${fmt(fleetRate)} a week of rental income. Over the next ${HORIZON} weeks the outlook is ${money(fcNet)} net, after ${fmt(fcPlanned)} of known bills and a ${fmt(fcBuffer)} repair buffer.`,
+      null);
+
+    // Money not collected
+    const gap = proj.projected - proj.received;
+    const pct = proj.projected ? proj.received / proj.projected : 1;
+    if (gap > 1) {
+      const parts = [];
+      if (proj.unpaid > 0) parts.push(`${fmt(proj.unpaid)} on weeks marked unpaid`);
+      if (proj.short > 0) parts.push(`${fmt(proj.short)} from short-paid weeks`);
+      if (proj.missing > 0) parts.push(`${fmt(proj.missing)} from weeks with no entry`);
+      add(pct < 0.93 ? "amber" : pct >= 0.97 ? "good" : "info",
+        `${pctStr(pct)} of expected rent has been collected — ${fmt(gap)} short`,
+        parts.join(", ") + ".",
+        proj.missing >= 100 ? "Log the missing weeks (WhatsApp cash announcements are the quickest source) so this number is honest." : null);
+    }
+
+    // Downtime cost (discounted weeks with a reason)
+    let downtime = 0, downWeeks = 0;
+    weeks.forEach(w => {
+      const car = cars.find(c => c.id === w.car_id); const rate = Number(car?.weekly_rate) || 130;
+      if (Number(w.amount) > 0 && Number(w.amount) < rate && /lost|repair|service|off the road|breakdown|down/i.test(w.notes || "")) { downtime += rate - Number(w.amount); downWeeks++; }
+    });
+    if (downWeeks >= 2) add("info", `Downtime has cost you ${fmt(downtime)} in ${downWeeks} discounted weeks`,
+      "These are weeks where you charged less because the car was off the road for service or repairs. Cars that break down less earn more — it is the hidden cost of repairs on top of the repair bill.", null);
+
+    perCar.forEach(p => {
+      const car = p.car;
+      const cw = weeks.filter(w => w.car_id === car.id).sort((a, b) => b.week_start.localeCompare(a.week_start));
+      const last8 = cw.slice(0, 8);
+      const wkKm = wkKmOf(cw);
+      const odo = currentOdometer(car, weeks);
+
+      // Money owed and payment behaviour
+      const owedWeeks = cw.filter(w => !w.paid);
+      const owed = owedWeeks.reduce((s, w) => s + owedOf(w), 0);
+      if (owed > 0) add("red", `${car.name} owes you ${fmt(owed)}`,
+        `Unpaid on ${owedWeeks.map(w => shortDate(w.week_start)).join(", ")}. Balances that roll forward tend to be the ones that never get paid.`,
+        "Collect it on the next cash day, before it becomes a second week behind.", car.id);
+      const lateN = last8.filter(isLate).length;
+      if (last8.length >= 6) {
+        if (lateN >= 3) add("amber", `${car.name}'s driver paid late or part-paid in ${lateN} of the last ${last8.length} weeks`,
+          "A pattern, not a one-off. Late weeks are where income goes missing from the records and where arguments start.", "Set one fixed cash day and time and stick to it; a written warning has more weight when it cites the pattern.", car.id);
+        else if (lateN === 0) add("good", `${car.name} has paid cleanly for ${last8.length} weeks straight`, "No late or pending notes on any recent week.", null, car.id);
+      }
+
+      // Mileage trend
+      const recent = cw.slice(0, 4), prev = cw.slice(4, 12);
+      if (recent.length === 4 && prev.length >= 4) {
+        const a = recent.reduce((s, w) => s + Number(w.km || 0), 0) / 4;
+        const b = prev.reduce((s, w) => s + Number(w.km || 0), 0) / prev.length;
+        if (b > 200 && Math.abs(a / b - 1) >= 0.25) {
+          const down = a < b;
+          add("info", `${car.name} mileage is ${down ? "down" : "up"} ${Math.abs(Math.round((a / b - 1) * 100))}% over the last 4 weeks (${Math.round(a)} vs ${Math.round(b)} km/wk)`,
+            down ? "Less driving means less income for the driver, which is when payments start slipping, or the car is spending time off the road." : "More driving than usual: more income for the driver, but also faster wear and an earlier service.",
+            down ? "Worth a quick check on why." : null, car.id);
+        }
+      }
+
+      // Repair spike vs this car's own normal
+      const since = addDays(t, -56);
+      const recentRep = costs.filter(c => c.car_id === car.id && costBucket(c) === "Repairs" && (c.date || "") >= since).reduce((s, c) => s + Number(c.amount || 0), 0);
+      const usual = p.repairPerWeek * 8;
+      if (recentRep >= 100 && recentRep > usual * 2) add(odo > 120000 ? "amber" : "info", `Repairs on ${car.name} ran ${(recentRep / Math.max(1, usual)).toFixed(1)}× normal in the last 8 weeks (${fmt(recentRep)} vs a usual ${fmt(usual)})`,
+        odo > 120000 ? `At about ${Math.round(odo).toLocaleString()} km the car is in its wear-parts years, so expect more of this.` : `A cluster of fixes at once (${Math.round(odo).toLocaleString()} km on the clock). On a younger car this is usually a one-off, not a trend.`,
+        odo > 120000 ? "Keep a repair fund of roughly " + fmt(Math.max(p.repairPerWeek * 1.5, 10)) + " a week for this car." : null, car.id);
+
+      // Cost drag
+      const top = Object.entries(p.buckets).sort((a, b) => b[1] - a[1])[0];
+      if (top && p.totalCosts > 0) add("info", `${car.name}: ${top[0]} is the biggest cost (${fmt(top[1])}, ${pctStr(top[1] / p.totalCosts)} of its ${fmt(p.totalCosts)})`,
+        `It nets ${fmt(p.netPerWeek)} a week, a ${pctStr(p.margin)} margin, which is ${p.margin >= 0.4 ? "healthy" : p.margin >= 0.2 ? "one to watch" : "weak"}. Running cost is ${fmt(p.costPerWeek)} a week, or ${(p.costPerKm * 100).toFixed(1)}c per km.`, null, car.id);
+
+      // Insurer absorbed damage
+      if (p.insurerPaid > 0 && p.insurerPaidAmt > 0) add("good", `Insurance absorbed ${fmt(p.insurerPaidAmt)} of damage on ${car.name}`,
+        "That repair is not counted in your costs. The premium is, so it is working as intended.", null, car.id);
+
+      // Oil service ETA
+      (car.alerts || []).filter(a => /oil/i.test(a.label)).forEach(a => {
+        const remaining = a.intervalKm - (odo - a.lastDoneKm);
+        const days = Math.round(remaining / wkKm * 7);
+        if (remaining <= 0) add("red", `${car.name} is ${Math.round(-remaining).toLocaleString()} km past its ${a.label} service`, "Book it now; this is the cheapest repair you can avoid.", null, car.id);
+        else if (days <= 60) add("amber", `${car.name} needs ${a.label} in about ${days} days (around ${shortDate(addDays(t, days))})`,
+          `${Math.round(remaining).toLocaleString()} km to go at roughly ${Math.round(wkKm)} km a week.`, "Plan the visit with the mechanic; log the cost and the counter resets itself.", car.id);
+      });
+    });
+
+    // Cross-car repair rate
+    const withKm = perCar.filter(p => p.km > 2000);
+    if (withKm.length >= 2) {
+      const sorted = [...withKm].sort((a, b) => b.repairPer1000 - a.repairPer1000);
+      const hi = sorted[0], lo = sorted[sorted.length - 1];
+      if (lo.repairPer1000 > 0 && hi.repairPer1000 / lo.repairPer1000 >= 1.5 && hi.repairPer1000 > 20) add("amber",
+        `${hi.car.name} costs ${(hi.repairPer1000 / lo.repairPer1000).toFixed(1)}× more to keep on the road than ${lo.car.name}`,
+        `${fmt(hi.repairPer1000)} of repairs per 1,000 km against ${fmt(lo.repairPer1000)}. If the gap keeps widening, this is the car to sell or replace first.`, null, hi.car.id);
+    }
+
+    // Cash crunch ahead
+    if (heaviest && heaviest.planned > 0) {
+      const tbc = heaviest.items.filter(i => !i.amount).length;
+      add(heaviest.planned > heaviest.income * 0.6 ? "amber" : "info",
+        `Heaviest bill week: ${shortDate(heaviest.start)} – ${shortDate(heaviest.end)}, ${fmt(heaviest.planned)} due${tbc ? " plus " + tbc + " bill(s) with no amount yet" : ""}`,
+        heaviest.items.map(i => i.label + (i.amount ? " " + fmt(i.amount) : " (amount TBC)")).join("; ") + ".",
+        `Set aside about ${fmt((fcPlanned + fcBuffer) / HORIZON)} a week from now so it never hits as a surprise.`);
+    }
+
+    // Documents about to lapse
+    const latestDoc = {};
+    docs.forEach(d => { const k = d.car_id + "|" + (d.type.includes("Insurance") ? "Insurance" : d.type); if (!latestDoc[k] || d.expiry > latestDoc[k].expiry) latestDoc[k] = d; });
+    Object.values(latestDoc).forEach(d => {
+      const left = dayDiff(t, d.expiry); const car = cars.find(c => c.id === d.car_id);
+      if (!car) return;
+      if (left < 0) add("red", `${car.name} ${d.type} expired ${-left} days ago`, "Driving uninsured or unlicensed risks fines and voids any claim.", "Renew it, then log it in Docs.", car.id);
+      else if (left <= 30) add("amber", `${car.name} ${d.type} expires in ${left} days (${shortDate(d.expiry)})`, "", "Renew it, then log it in Docs.", car.id);
+    });
+
+    return out.map((f, i) => ({ ...f, i })).sort((a, b) => rankOf[a.sev] - rankOf[b.sev] || a.i - b.i);
+  }, [cars, weeks, costs, docs, incidents, perCar, proj, forecast]);
+
   const label = { fontSize: 10, color: C.muted, textTransform: "uppercase", letterSpacing: 1 };
   const bucketColors = { Insurance: C.amber, Servicing: C.cyan, Repairs: C.red, Accessories: C.purple, "Licences & docs": C.green, Other: C.muted };
 
-  if (!perCar.length) return <div style={S.page}><div style={S.title}>Analytics</div><div style={{ ...S.card, color: C.muted }}>Log some weeks and costs first — analytics build from your data.</div></div>;
+  if (!perCar.length) return <div style={S.page}><div style={S.title}>Insights</div><div style={{ ...S.card, color: C.muted }}>Log some weeks and costs first — insights build from your data.</div></div>;
 
   return (
     <div style={S.page}>
       <div style={{ marginBottom: 16 }}>
-        <div style={S.title}>Analytics</div>
-        <div style={S.sub}>Is each car paying its way? · all time to {shortDate(t)}</div>
+        <div style={S.title}>Insights</div>
+        <div style={S.sub}>What the data says, then the numbers · all time to {shortDate(t)}</div>
+      </div>
+
+      {/* 0. Findings */}
+      <div style={{ ...S.card, marginBottom: 16 }}>
+        <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 10 }}>What the data says</div>
+        {(showAllFindings ? findings : findings.slice(0, 7)).map(f => {
+          const col = { head: C.cyan, red: C.red, amber: C.amber, info: C.muted, good: C.green }[f.sev];
+          const car = f.carId && cars.find(c => c.id === f.carId);
+          return (
+            <div key={f.i} style={{ borderLeft: `3px solid ${col}`, paddingLeft: 12, marginBottom: 14 }}>
+              <div style={{ fontWeight: 700, fontSize: f.sev === "head" ? 15 : 13, lineHeight: 1.35, color: f.sev === "head" ? C.cyan : undefined }}>{f.title}</div>
+              {f.body && <div style={{ fontSize: 12, color: C.muted, marginTop: 3, lineHeight: 1.5 }}>{f.body}</div>}
+              {f.action && <div style={{ fontSize: 12, marginTop: 4, color: col === C.muted ? C.cyan : col }}>→ {f.action}</div>}
+            </div>
+          );
+        })}
+        {findings.length > 7 && (
+          <button onClick={() => setShowAllFindings(v => !v)} style={{ background: "transparent", border: `1px solid ${C.border}`, color: C.muted, borderRadius: 8, padding: "6px 14px", fontSize: 12, cursor: "pointer" }}>
+            {showAllFindings ? "Show fewer" : `Show ${findings.length - 7} more`}
+          </button>
+        )}
       </div>
 
       {/* 1. Projected vs received */}
