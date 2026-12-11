@@ -90,6 +90,18 @@ function currentOdometer(car, weeks) {
     .reduce((s, w) => s + Number(w.km || 0), 0);
   return baseline + countedKm;
 }
+// Estimated odometer on a given date, from the baseline plus logged weekly km (partial week pro-rated).
+function odometerAt(car, weeks, date) {
+  const baseline = Number(car.odometer_baseline || 0);
+  const bd = car.odometer_baseline_date;
+  let km = 0;
+  weeks.filter(w => w.car_id === car.id && (!bd || w.week_start >= bd)).forEach(w => {
+    const end = w.week_end || addDays(w.week_start, 6);
+    if (date >= end) km += Number(w.km || 0);
+    else if (date >= w.week_start) km += Number(w.km || 0) * ((dayDiff(w.week_start, date) + 1) / Math.max(1, dayDiff(w.week_start, end) + 1));
+  });
+  return baseline + km;
+}
 // ── Analytics helpers ─────────────────────────────────────────────────────────
 const DAY_MS = 86400000;
 function dayDiff(a, b) { return Math.round((Date.parse(b + "T00:00:00Z") - Date.parse(a + "T00:00:00Z")) / DAY_MS); }
@@ -630,9 +642,25 @@ function CostForm({ cForm, setCForm, cars, editingCostId, syncing, onSave, onCan
           </select>
         </div>
       </div>
-      <div style={{ marginBottom: 14 }}><label style={S.label}>Description</label>
+      <div style={{ marginBottom: 12 }}><label style={S.label}>Description</label>
         <input style={S.input} placeholder="e.g. 3 tyres, insurance..." value={cForm.notes} onChange={e => setCForm(f => ({ ...f, notes: e.target.value }))} />
       </div>
+      {(cars.find(c => c.id === cForm.carId)?.alerts || []).length > 0 && (
+        <div style={{ ...S.row, marginBottom: 14 }}>
+          <div style={{ flex: 2 }}><label style={S.label}>Counts as service for</label>
+            <select style={S.input} value={cForm.serviceFor || "none"} onChange={e => setCForm(f => ({ ...f, serviceFor: e.target.value }))}>
+              <option value="auto">Auto — detect from description</option>
+              <option value="none">None</option>
+              {(cars.find(c => c.id === cForm.carId)?.alerts || []).map(a => <option key={a.id} value={a.id}>{a.label} — reset counter</option>)}
+            </select>
+          </div>
+          {(cForm.serviceFor || "none") !== "none" && (
+            <div style={{ flex: 1 }}><label style={S.label}>Odometer (optional)</label>
+              <input type="number" inputMode="numeric" style={S.input} placeholder="estimated" value={cForm.odometer || ""} onChange={e => setCForm(f => ({ ...f, odometer: e.target.value }))} />
+            </div>
+          )}
+        </div>
+      )}
       <div style={S.row}>
         <button style={S.btn(C.red)} onClick={onSave} disabled={syncing}>{syncing ? "Saving..." : editingCostId ? "Update" : "Save"}</button>
         <button style={S.ghost} onClick={onCancel}>Cancel</button>
@@ -2833,7 +2861,7 @@ function AppInner({ session }) {
   const [activeDay, setActiveDay] = useState(null);
 
   const blankDaily = () => ({ carId: cars[0]?.id || "", weekStart: getMondayStr(), weekEnd: getSundayStr(getMondayStr()), entryMode: "daily", totalKm: "", days: Array(7).fill(""), amount: "", paid: true, notes: "" });
-  const blankCost = { carId: cars[0]?.id || "", date: today(), amount: "", category: "Service & Insurance", notes: "" };
+  const blankCost = { carId: cars[0]?.id || "", date: today(), amount: "", category: "Service & Insurance", notes: "", serviceFor: "auto", odometer: "" };
   const blankDoc = { carId: cars[0]?.id || "", type: DOC_TYPES[0], expiry: "", start_date: "", insurer: "", notes: "", amount: "" };
 
   const [wForm, setWForm] = useState(blankDaily);
@@ -3124,6 +3152,30 @@ function AppInner({ session }) {
     setShowW(true); window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
+  // A cost marked as a service resets that maintenance counter (and logs a service record).
+  async function applyServiceCounter(f) {
+    if (!f.serviceFor || f.serviceFor === "none") return null;
+    const car = cars.find(c => c.id === f.carId);
+    if (!car) return null;
+    let alert = null;
+    if (f.serviceFor === "auto") {
+      if (/oil|routine|mainten|mantain|service/i.test(f.notes || "") && !/align|balanc|tyre|tire/i.test(f.notes || "")) alert = (car.alerts || []).find(a => /oil/i.test(a.label));
+    } else alert = (car.alerts || []).find(a => a.id === f.serviceFor);
+    if (!alert) return null;
+    const odo = Math.round(f.odometer ? Number(f.odometer) : odometerAt(car, weeks, f.date));
+    if (odo <= Number(alert.lastDoneKm || 0)) return null; // never move a counter backwards
+    const newAlerts = (car.alerts || []).map(a => a.id === alert.id ? { ...a, lastDoneKm: odo } : a);
+    const { error } = await supabase.from("cars").update({ alerts: newAlerts }).eq("id", car.id);
+    if (error) return null;
+    setCars(cs => cs.map(x => x.id === car.id ? { ...x, alerts: newAlerts } : x));
+    const { data: rec } = await supabase.from("service_records").insert({
+      user_id: userId, car_id: car.id, alert_id: alert.id, alert_label: alert.label, date: f.date, odometer_km: odo,
+      notes: "From cost entry: " + (f.notes || "service") + (f.odometer ? "" : " · odometer estimated from weekly km"),
+    }).select().single();
+    if (rec) setServiceRecords(r => [rec, ...r]);
+    return alert.label + " counter reset at " + odo.toLocaleString() + " km";
+  }
+
   async function handleSaveCost() {
     if (!cForm.carId || !cForm.date || !cForm.amount) return;
     setSyncing(true);
@@ -3132,13 +3184,14 @@ function AppInner({ session }) {
       const { data, error } = await supabase.from("costs").update(updates).eq("id", editingCostId).select().single();
       if (!error) {
         setCosts(c => c.map(x => x.id === editingCostId ? data : x));
-        toast_("✓ Cost updated");
+        const resetMsg = await applyServiceCounter(cForm);
+        toast_("✓ Cost updated" + (resetMsg ? " · " + resetMsg : ""));
         setShowC(false); setCForm(blankCost); setEditingCostId(null);
       } else toast_("Error saving");
     } else {
       const row = { car_id: cForm.carId, user_id: userId, date: cForm.date, amount: Number(cForm.amount), category: cForm.category, notes: cForm.notes };
       const { data, error } = await supabase.from("costs").insert(row).select().single();
-      if (!error) { setCosts(c => [data, ...c]); toast_("✓ Cost saved"); setShowC(false); setCForm(f => ({ ...f, amount: "", notes: "" })); }
+      if (!error) { setCosts(c => [data, ...c]); const resetMsg = await applyServiceCounter(cForm); toast_("✓ Cost saved" + (resetMsg ? " · " + resetMsg : "")); setShowC(false); setCForm(f => ({ ...f, amount: "", notes: "", odometer: "", serviceFor: "auto" })); }
       else toast_("Error saving");
     }
     setSyncing(false);
@@ -3146,7 +3199,7 @@ function AppInner({ session }) {
 
   function startEditCost(cost) {
     setEditingCostId(cost.id);
-    setCForm({ carId: cost.car_id, date: cost.date, amount: String(cost.amount), category: cost.category, notes: cost.notes || "" });
+    setCForm({ carId: cost.car_id, date: cost.date, amount: String(cost.amount), category: cost.category, notes: cost.notes || "", serviceFor: "none", odometer: "" });
     setShowC(true);
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
