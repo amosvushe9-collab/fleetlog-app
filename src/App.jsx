@@ -740,6 +740,11 @@ function IncidentForm({ form, setForm, cars, syncing, uploading, onSave, onCance
         </div>
       </div>
 
+      <label style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12, fontSize: 13, cursor: "pointer" }}>
+        <input type="checkbox" checked={!!form.insuranceCovered} onChange={e => setForm(f => ({ ...f, insuranceCovered: e.target.checked }))} />
+        <span>Paid by insurance <span style={{ color: C.muted, fontSize: 11 }}>(not counted as your cost)</span></span>
+      </label>
+
       <div style={{ marginBottom: 12 }}>
         <label style={S.label}>Notes</label>
         <input style={S.input} placeholder="insurance claim number, fault details, etc." value={form.notes} onChange={e => setForm(f => ({ ...f, notes: e.target.value }))} />
@@ -1342,8 +1347,7 @@ function Dashboard({ cars, weeks, costs, incidents, docs, movements, allAlerts, 
       {(() => {
         const totalIn    = weeks.filter(w => w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
         const totalOut   = costs.reduce((s, c) => s + Number(c.amount || 0), 0)
-                         + (docs || []).reduce((s, d) => s + Number(d.amount || 0), 0)
-                         + incidents.reduce((s, i) => s + Number(i.repair_amount || i.quotation_amount || 0), 0);
+                         + incidents.filter(i => !i.insurance_covered).reduce((s, i) => s + Number(i.repair_amount || i.quotation_amount || 0), 0);
         const totalMoved = (movements || []).filter(m => !m.repaid).reduce((s, m) => s + Number(m.amount || 0), 0);
         const cash = totalIn - totalOut - totalMoved;
         const col  = cash >= 0 ? C.green : C.red;
@@ -1844,10 +1848,12 @@ function Costs({
                 <td style={S.td}><span style={{ background: C.faint, borderRadius: 6, padding: "2px 8px", fontSize: 11 }}>{c.category}</span></td>
                 <td style={{ ...S.td, color: C.muted }}>{c.notes}</td>
                 <td style={S.td}>
+                  {c.derived ? <span style={{ fontSize: 10, color: C.muted, whiteSpace: "nowrap" }} title="Entered in Docs — edit it there">from Docs</span> : (
                   <div style={{ display: "flex", gap: 10 }}>
                     <button onClick={() => onStartEditCost(c)} style={{ background: "none", border: "none", color: C.muted, cursor: "pointer", fontSize: 13 }} title="Edit">✎</button>
                     <button onClick={() => del("costs", c.id, setCosts)} style={{ background: "none", border: "none", color: C.border, cursor: "pointer" }} title="Delete">✕</button>
                   </div>
+                  )}
                 </td>
               </tr>
             ))}
@@ -2138,6 +2144,7 @@ function Docs({ docs, cars, del, setDocs, showForm, setShowForm, form, setForm, 
                   <div style={{ fontSize: 11, color: C.muted, marginTop: 2 }}>
                     <span style={{ color: carColor(inc.car_id), fontWeight: 600 }}>{carName(inc.car_id)}</span>
                     {" · "}{inc.date}{inc.repair_shop ? ` · ${inc.repair_shop}` : ""}
+                    {inc.insurance_covered && <span style={{ marginLeft: 8, background: C.green + "22", color: C.green, borderRadius: 6, padding: "1px 7px", fontSize: 10, fontWeight: 700 }}>INSURER PAID</span>}
                   </div>
                 </div>
                 <select
@@ -2233,14 +2240,7 @@ function MonthlyCashFlow({ weeks, costs, docs, incidents, movements, markRepaid,
       map[k].costItems.push({ label: c.category || "Cost", amount: Number(c.amount || 0), notes: c.notes });
     });
 
-    docs.filter(d => d.amount).forEach(d => {
-      const k = monthKey(d.created_at?.slice(0, 10) || today());
-      ensure(k);
-      map[k].out += Number(d.amount);
-      map[k].costItems.push({ label: d.type, amount: Number(d.amount), notes: "compliance" });
-    });
-
-    incidents.filter(i => i.repair_amount || i.quotation_amount).forEach(i => {
+    incidents.filter(i => !i.insurance_covered && (i.repair_amount || i.quotation_amount)).forEach(i => {
       const k = monthKey(i.date);
       ensure(k);
       const amt = Number(i.repair_amount || i.quotation_amount);
@@ -2368,9 +2368,8 @@ function CashLedger({ weeks, costs, docs, incidents, movements, setMovements, sy
   // ── Totals pulled from other tabs ──
   const totalIn    = weeks.filter(w => w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
   const totalCosts = costs.reduce((s, c) => s + Number(c.amount || 0), 0);
-  const totalDocs  = docs.reduce((s, d) => s + Number(d.amount || 0), 0);
-  const totalRepairs = incidents.reduce((s, i) => s + Number(i.repair_amount || i.quotation_amount || 0), 0);
-  const totalOut   = totalCosts + totalDocs + totalRepairs;
+  const totalRepairs = incidents.filter(i => !i.insurance_covered).reduce((s, i) => s + Number(i.repair_amount || i.quotation_amount || 0), 0);
+  const totalOut   = totalCosts + totalRepairs;
 
   // Movements: outstanding loans count against balance until repaid
   const totalMoved = movements.filter(m => !m.repaid).reduce((s, m) => s + Number(m.amount || 0), 0);
@@ -2381,8 +2380,7 @@ function CashLedger({ weeks, costs, docs, incidents, movements, setMovements, sy
     const list = [];
     weeks.filter(w => w.paid).forEach(w => list.push({ date: w.week_start, label: "Week income", sub: "", amount: Number(w.amount || 0), dir: "in", color: C.green, source: "weekly" }));
     costs.forEach(c => list.push({ date: c.date, label: c.category || "Cost", sub: c.notes || "", amount: -Number(c.amount || 0), dir: "out", color: C.red, source: "costs" }));
-    docs.filter(d => d.amount).forEach(d => list.push({ date: d.created_at?.slice(0, 10) || today(), label: d.type + " licence", sub: "", amount: -Number(d.amount), dir: "out", color: C.amber, source: "compliance" }));
-    incidents.filter(i => i.repair_amount || i.quotation_amount).forEach(i => list.push({ date: i.date, label: "Repair: " + (i.description || "incident"), sub: i.repair_shop || "", amount: -Number(i.repair_amount || i.quotation_amount), dir: "out", color: C.red, source: "incidents" }));
+    incidents.filter(i => !i.insurance_covered && (i.repair_amount || i.quotation_amount)).forEach(i => list.push({ date: i.date, label: "Repair: " + (i.description || "incident"), sub: i.repair_shop || "", amount: -Number(i.repair_amount || i.quotation_amount), dir: "out", color: C.red, source: "incidents" }));
     movements.forEach(m => list.push({ date: m.date, label: MOVEMENT_LABELS[m.type] + ": " + m.description, sub: m.repaid ? "✓ Repaid" + (m.repaid_date ? " " + m.repaid_date : "") : "Outstanding", amount: m.repaid ? 0 : -Number(m.amount), dir: "move", color: m.repaid ? C.green : C.amber, source: "movements", id: m.id, repaid: m.repaid }));
     return list.sort((a, b) => b.date.localeCompare(a.date));
   }, [weeks, costs, docs, incidents, movements]);
@@ -2582,8 +2580,8 @@ function AppInner({ session }) {
   const [odoForm, setOdoForm] = useState({ reading: "", date: today() });
   const [showServiceForm, setShowServiceForm] = useState(null); // holds the car.id currently adding a record, or null
   const [serviceForm, setServiceForm] = useState({ alertId: "", date: today(), odometerKm: "", nextServiceKm: "", itemsDone: [], serviceType: "A", garage: "", notes: "", photoFile: null, photoPreview: null });
-  const blankIncident = () => ({ carId: cars[0]?.id || "", date: today(), description: "", repairShop: "", status: "Quoted", quotationAmount: "", repairAmount: "", notes: "", photoFiles: [] });
-  const [incidentForm, setIncidentForm] = useState({ carId: "", date: today(), description: "", repairShop: "", status: "Quoted", quotationAmount: "", repairAmount: "", notes: "", photoFiles: [] });
+  const blankIncident = () => ({ carId: cars[0]?.id || "", date: today(), description: "", repairShop: "", status: "Quoted", quotationAmount: "", repairAmount: "", notes: "", insuranceCovered: false, photoFiles: [] });
+  const [incidentForm, setIncidentForm] = useState({ carId: "", date: today(), description: "", repairShop: "", status: "Quoted", quotationAmount: "", repairAmount: "", notes: "", insuranceCovered: false, photoFiles: [] });
   const [showIncidentForm, setShowIncidentForm] = useState(false);
   const [editingIncidentId, setEditingIncidentId] = useState(null);
   // Kombi daily takings form
@@ -2633,10 +2631,22 @@ function AppInner({ session }) {
     }
   }, [cars]);
 
+  // Premiums/fees entered in Docs count as costs automatically — enter them once, in Docs.
+  const allCosts = useMemo(() => {
+    const fromDocs = docs.filter(d => Number(d.amount) > 0).map(d => ({
+      id: "doc-" + d.id, derived: true, car_id: d.car_id,
+      date: d.start_date || d.created_at?.slice(0, 10) || today(),
+      amount: Number(d.amount),
+      category: d.type.includes("Insurance") ? "Service & Insurance" : "Other",
+      notes: [d.type, d.insurer, d.notes].filter(Boolean).join(" · "),
+    }));
+    return [...costs, ...fromDocs].sort((a, b) => b.date.localeCompare(a.date));
+  }, [costs, docs]);
+
   // ── Stats ─────────────────────────────────────────────────────────────────
   const carStats = useMemo(() => cars.map(car => {
     const cw = weeks.filter(w => w.car_id === car.id);
-    const cc = costs.filter(c => c.car_id === car.id);
+    const cc = allCosts.filter(c => c.car_id === car.id);
     const totalKm       = cw.reduce((s, w) => s + Number(w.km || 0), 0);
     const totalReceived = cw.filter(w => w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
     const totalCosts    = cc.reduce((s, c) => s + Number(c.amount || 0), 0);
@@ -2646,7 +2656,7 @@ function AppInner({ session }) {
     const unpaidCount   = cw.filter(w => !w.paid).length;
     const unpaidAmt     = cw.filter(w => !w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
     return { car, totalKm, totalReceived, totalCosts, net, perKm, avgWeeklyKm, unpaidCount, unpaidAmt };
-  }), [cars, weeks, costs]);
+  }), [cars, weeks, allCosts]);
 
   const allAlerts = useMemo(() => {
     const out = [];
@@ -2971,6 +2981,7 @@ function AppInner({ session }) {
       quotationAmount: inc.quotation_amount ? String(inc.quotation_amount) : "",
       repairAmount: inc.repair_amount ? String(inc.repair_amount) : "",
       notes: inc.notes || "",
+      insuranceCovered: !!inc.insurance_covered,
       photoFiles: [], // can't re-edit uploaded photos, only add new ones
     });
   }
@@ -3008,13 +3019,14 @@ function AppInner({ session }) {
         repair_amount: incidentForm.repairAmount ? Number(incidentForm.repairAmount) : null,
         photo_urls: allPhotos.length ? allPhotos : null,
         notes: incidentForm.notes,
+        insurance_covered: !!incidentForm.insuranceCovered,
       };
       const { data, error } = await supabase.from("incidents").update(updates).eq("id", editingIncidentId).select().single();
       if (!error) {
         setIncidents(i => i.map(x => x.id === editingIncidentId ? data : x));
         toast_("✓ Incident updated");
         setEditingIncidentId(null);
-        setIncidentForm({ carId: cars[0]?.id || "", date: today(), description: "", repairShop: "", status: "Quoted", quotationAmount: "", repairAmount: "", notes: "", photoFiles: [] });
+        setIncidentForm({ carId: cars[0]?.id || "", date: today(), description: "", repairShop: "", status: "Quoted", quotationAmount: "", repairAmount: "", notes: "", insuranceCovered: false, photoFiles: [] });
       } else toast_("Error saving");
     } else {
       const row = {
@@ -3025,13 +3037,14 @@ function AppInner({ session }) {
         repair_amount: incidentForm.repairAmount ? Number(incidentForm.repairAmount) : null,
         photo_urls: photoUrls.length ? photoUrls : null,
         notes: incidentForm.notes,
+        insurance_covered: !!incidentForm.insuranceCovered,
       };
       const { data, error } = await supabase.from("incidents").insert(row).select().single();
       if (!error) {
         setIncidents(i => [data, ...i]);
         toast_("✓ Incident logged");
         setShowIncidentForm(false);
-        setIncidentForm({ carId: cars[0]?.id || "", date: today(), description: "", repairShop: "", status: "Quoted", quotationAmount: "", repairAmount: "", notes: "", photoFiles: [] });
+        setIncidentForm({ carId: cars[0]?.id || "", date: today(), description: "", repairShop: "", status: "Quoted", quotationAmount: "", repairAmount: "", notes: "", insuranceCovered: false, photoFiles: [] });
       } else toast_("Error saving");
     }
     setSyncing(false);
@@ -3242,7 +3255,7 @@ function AppInner({ session }) {
       </nav>
 
       {view === "dashboard" && (
-        <Dashboard cars={cars} weeks={weeks} costs={costs} incidents={incidents} docs={docs} movements={movements} allAlerts={allAlerts} docAlerts={docAlerts} paymentAlerts={paymentAlerts} missingWeekAlerts={missingWeekAlerts} carName={carName} setView={setView} sector={sector} />
+        <Dashboard cars={cars} weeks={weeks} costs={allCosts} incidents={incidents} docs={docs} movements={movements} allAlerts={allAlerts} docAlerts={docAlerts} paymentAlerts={paymentAlerts} missingWeekAlerts={missingWeekAlerts} carName={carName} setView={setView} sector={sector} />
       )}
 
       {view === "weekly" && (
@@ -3266,7 +3279,7 @@ function AppInner({ session }) {
 
       {view === "costs" && (
         <Costs
-          costs={costs} cars={cars} filterCar={filterCar} setFilterCar={setFilterCar}
+          costs={allCosts} cars={cars} filterCar={filterCar} setFilterCar={setFilterCar}
           carColor={carColor} carName={carName} del={del} setCosts={setCosts}
           showC={showC} setShowC={setShowC} cForm={cForm} setCForm={setCForm}
           editingCostId={editingCostId} setEditingCostId={setEditingCostId}
@@ -3277,7 +3290,7 @@ function AppInner({ session }) {
 
       {view === "cash" && (
         <CashLedger
-          weeks={weeks} costs={costs} docs={docs} incidents={incidents}
+          weeks={weeks} costs={allCosts} docs={docs} incidents={incidents}
           movements={movements} setMovements={setMovements}
           syncing={syncing} setSyncing={setSyncing}
           userId={userId} setView={setView}
