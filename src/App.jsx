@@ -90,6 +90,45 @@ function currentOdometer(car, weeks) {
     .reduce((s, w) => s + Number(w.km || 0), 0);
   return baseline + countedKm;
 }
+// ── Analytics helpers ─────────────────────────────────────────────────────────
+const DAY_MS = 86400000;
+function dayDiff(a, b) { return Math.round((Date.parse(b + "T00:00:00Z") - Date.parse(a + "T00:00:00Z")) / DAY_MS); }
+function addDays(d, n) { return new Date(Date.parse(d + "T00:00:00Z") + n * DAY_MS).toISOString().slice(0, 10); }
+function mondayOf(d) { const dow = new Date(d + "T00:00:00Z").getUTCDay(); return addDays(d, -((dow + 6) % 7)); }
+function shortDate(d) { return new Date(d + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" }); }
+
+// Groups a cost row into a bucket for analysis. Docs-derived rows and old "Full cover" entries count as Insurance.
+function costBucket(c) {
+  const n = (c.notes || "").toLowerCase();
+  if (/insurance|full cover|third party/.test(n)) return "Insurance";
+  if (c.derived) return "Licences & docs";
+  if (c.category === "Repairs") return "Repairs";
+  if (c.category === "Accessories") return "Accessories";
+  if (/service|mainten|mantain|oil|filter|align|balanc/.test(n)) return "Servicing";
+  return "Other";
+}
+
+// Projected income = weekly rate × weeks elapsed since the car's first logged week.
+// The gap to what was actually received is split into unpaid, short-paid and missing/unlogged weeks.
+function incomeProjection(cars, weeks) {
+  const t = today();
+  const rows = cars.map(car => {
+    const cw = weeks.filter(w => w.car_id === car.id);
+    if (!cw.length) return null;
+    const rate = Number(car.weekly_rate) || 130;
+    const first = cw.reduce((m, w) => (w.week_start < m ? w.week_start : m), cw[0].week_start);
+    const weeksElapsed = Math.max(1, Math.floor(dayDiff(first, t) / 7));
+    const projected = weeksElapsed * rate;
+    const received = cw.filter(w => w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
+    const unpaid = cw.filter(w => !w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
+    const short = cw.reduce((s, w) => s + Math.max(0, rate - Number(w.amount || 0)), 0);
+    const missing = Math.max(0, projected - received - unpaid - short);
+    return { car, rate, first, weeksElapsed, projected, received, unpaid, short, missing, pct: projected ? received / projected : 0 };
+  }).filter(Boolean);
+  const sum = k => rows.reduce((s, r) => s + r[k], 0);
+  return { rows, projected: sum("projected"), received: sum("received"), unpaid: sum("unpaid"), short: sum("short"), missing: sum("missing") };
+}
+
 function monthKey(dateStr) { return dateStr ? dateStr.slice(0, 7) : ""; }
 function monthLabel(key) {
   if (key === "all") return "All Time";
@@ -1343,6 +1382,27 @@ function Dashboard({ cars, weeks, costs, incidents, docs, movements, allAlerts, 
         <Stat label="Fleet km" value={fmtKm(totKm)} color={C.cyan} />
       </div>
 
+      {/* Projected vs received — links to Analytics */}
+      {(() => {
+        const p = incomeProjection(cars, weeks);
+        if (!p.rows.length) return null;
+        const pct = p.projected ? p.received / p.projected : 0;
+        const col = pct >= 0.95 ? C.green : pct >= 0.85 ? C.amber : C.red;
+        return (
+          <div onClick={() => setView("analytics")} style={{ ...S.card, marginBottom: 16, cursor: "pointer", borderColor: col + "44" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <div style={{ fontWeight: 700, fontSize: 13 }}>📈 Projected vs received <span style={{ color: C.muted, fontWeight: 500, fontSize: 10 }}>· all time</span></div>
+              <span style={{ fontSize: 11, color: C.cyan }}>Analytics ›</span>
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, fontFamily: "monospace", marginBottom: 6 }}>
+              <span>{fmt(p.received)} <span style={{ color: C.muted }}>of {fmt(p.projected)}</span></span>
+              <span style={{ color: col, fontWeight: 700 }}>{(pct * 100).toFixed(0)}% · gap {fmt(p.projected - p.received)}</span>
+            </div>
+            <div style={{ height: 6, background: C.border, borderRadius: 99 }}><div style={{ height: 6, borderRadius: 99, width: Math.min(100, pct * 100) + "%", background: col }} /></div>
+          </div>
+        );
+      })()}
+
       {/* Cash Position Card — links to Cash tab */}
       {(() => {
         const totalIn    = weeks.filter(w => w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
@@ -1803,6 +1863,217 @@ function Weekly({
           })()}
         </table>
       </div>
+    </div>
+  );
+}
+
+function Analytics({ cars, weeks, costs, incidents, docs, setView }) {
+  const t = today();
+  const HORIZON = 16;
+
+  const proj = useMemo(() => incomeProjection(cars, weeks), [cars, weeks]);
+
+  // Per-car profitability, cost mix and repair rate
+  const perCar = useMemo(() => cars.map(car => {
+    const cw = weeks.filter(w => w.car_id === car.id);
+    if (!cw.length) return null;
+    const cc = costs.filter(c => c.car_id === car.id);
+    const first = cw.reduce((m, w) => (w.week_start < m ? w.week_start : m), cw[0].week_start);
+    const wksElapsed = Math.max(1, dayDiff(first, t) / 7);
+    const received = cw.filter(w => w.paid).reduce((s, w) => s + Number(w.amount || 0), 0);
+    const km = cw.reduce((s, w) => s + Number(w.km || 0), 0);
+    const buckets = {};
+    cc.forEach(c => { const b = costBucket(c); buckets[b] = (buckets[b] || 0) + Number(c.amount || 0); });
+    const totalCosts = Object.values(buckets).reduce((a, b) => a + b, 0);
+    const net = received - totalCosts;
+    const inc = incidents.filter(i => i.car_id === car.id);
+    const repairs = buckets["Repairs"] || 0;
+    return {
+      car, received, km, buckets, totalCosts, net, wksElapsed,
+      margin: received ? net / received : 0,
+      netPerWeek: net / wksElapsed,
+      costPerWeek: totalCosts / wksElapsed,
+      costPerKm: km ? totalCosts / km : 0,
+      repairPerWeek: repairs / wksElapsed,
+      repairPer1000: km ? (repairs / km) * 1000 : 0,
+      incidents: inc.length,
+      insurerPaid: inc.filter(i => i.insurance_covered).length,
+      insurerPaidAmt: inc.filter(i => i.insurance_covered).reduce((s, i) => s + Number(i.repair_amount || i.quotation_amount || 0), 0),
+      rate: Number(car.weekly_rate) || 130,
+    };
+  }).filter(Boolean), [cars, weeks, costs, incidents]);
+
+  // 16-week look-ahead: projected income against known/likely costs, placed on the week they fall due
+  const forecast = useMemo(() => {
+    const start = mondayOf(t);
+    const bks = Array.from({ length: HORIZON }, (_, i) => ({ start: addDays(start, i * 7), end: addDays(start, i * 7 + 6), items: [], income: 0, buffer: 0 }));
+    const place = (date, item) => {
+      const d = dayDiff(start, date);
+      const idx = d < 0 ? 0 : Math.floor(d / 7);
+      if (idx < HORIZON) bks[idx].items.push({ ...item, overdue: !!item.overdue || d < 0 });
+    };
+    const rateSum = cars.reduce((s, c) => s + (Number(c.weekly_rate) || 130), 0);
+    const allServ = costs.filter(c => costBucket(c) === "Servicing" && /oil|routine|mainten|mantain|service/i.test(c.notes || "") && !/align/i.test(c.notes || ""));
+    const avg = arr => (arr.length ? arr.reduce((s, c) => s + Number(c.amount), 0) / arr.length : null);
+    const fleetServiceAvg = avg(allServ);
+
+    cars.forEach(car => {
+      const cw = weeks.filter(w => w.car_id === car.id).sort((a, b) => b.week_start.localeCompare(a.week_start));
+      const pc = perCar.find(p => p.car.id === car.id);
+      bks.forEach(b => { b.income += Number(car.weekly_rate) || 130; b.buffer += pc ? pc.repairPerWeek : 0; });
+
+      // Insurance renewals (repeat each term across the horizon)
+      const ins = docs.filter(d => d.car_id === car.id && d.type.includes("Insurance")).sort((a, b) => b.expiry.localeCompare(a.expiry));
+      if (ins.length) {
+        const cur = ins[0];
+        const withAmt = ins.find(d => Number(d.amount) > 0);
+        const insCosts = costs.filter(c => c.car_id === car.id && costBucket(c) === "Insurance" && !c.derived);
+        const premium = withAmt ? Number(withAmt.amount) : avg(insCosts);
+        const term = cur.start_date ? Math.max(30, dayDiff(cur.start_date, cur.expiry)) : 120;
+        let due = cur.expiry;
+        for (let k = 0; k < 4 && dayDiff(start, due) < HORIZON * 7; k++) {
+          place(due, { kind: "insurance", label: car.name + " insurance renewal", amount: premium, est: true });
+          due = addDays(due, term);
+        }
+      }
+
+      // Licence / roadworthy renewals
+      const latest = {};
+      docs.filter(d => d.car_id === car.id && !d.type.includes("Insurance")).forEach(d => { if (!latest[d.type] || d.expiry > latest[d.type].expiry) latest[d.type] = d; });
+      Object.values(latest).forEach(d => {
+        if (dayDiff(start, d.expiry) < HORIZON * 7) place(d.expiry, { kind: "doc", label: car.name + " " + d.type, amount: d.amount ? Number(d.amount) : null, est: true });
+      });
+
+      // Km-based servicing, projected from recent weekly mileage
+      const recent = cw.slice(0, 8);
+      const wkKm = recent.length ? Math.max(100, recent.reduce((s, w) => s + Number(w.km || 0), 0) / recent.length) : 600;
+      const odo = currentOdometer(car, weeks);
+      const carServ = avg(allServ.filter(c => c.car_id === car.id));
+      (car.alerts || []).forEach(a => {
+        const remaining = a.intervalKm - (odo - a.lastDoneKm);
+        const first = remaining <= 0 ? 0 : Math.round((remaining / wkKm) * 7);
+        const cycle = Math.max(7, Math.round((a.intervalKm / wkKm) * 7));
+        for (let k = 0; k < 4; k++) {
+          const date = addDays(t, first + k * cycle);
+          if (dayDiff(start, date) >= HORIZON * 7) break;
+          place(date, { kind: "service", label: car.name + " " + a.label, amount: carServ ?? fleetServiceAvg, est: true, overdue: k === 0 && remaining <= 0 });
+        }
+      });
+    });
+    bks.forEach(b => { b.planned = b.items.reduce((s, i) => s + (i.amount || 0), 0); b.net = b.income - b.planned - b.buffer; });
+    return bks;
+  }, [cars, weeks, costs, docs, perCar]);
+
+  const fcIncome = forecast.reduce((s, b) => s + b.income, 0);
+  const fcPlanned = forecast.reduce((s, b) => s + b.planned, 0);
+  const fcBuffer = forecast.reduce((s, b) => s + b.buffer, 0);
+  const heaviest = forecast.reduce((m, b) => (b.planned > (m?.planned || 0) ? b : m), null);
+
+  const pctStr = n => (n * 100).toFixed(0) + "%";
+  const money = n => (n < 0 ? "−" : "") + fmt(Math.abs(n));
+  const label = { fontSize: 10, color: C.muted, textTransform: "uppercase", letterSpacing: 1 };
+  const bucketColors = { Insurance: C.amber, Servicing: C.cyan, Repairs: C.red, Accessories: C.purple, "Licences & docs": C.green, Other: C.muted };
+
+  if (!perCar.length) return <div style={S.page}><div style={S.title}>Analytics</div><div style={{ ...S.card, color: C.muted }}>Log some weeks and costs first — analytics build from your data.</div></div>;
+
+  return (
+    <div style={S.page}>
+      <div style={{ marginBottom: 16 }}>
+        <div style={S.title}>Analytics</div>
+        <div style={S.sub}>Is each car paying its way? · all time to {shortDate(t)}</div>
+      </div>
+
+      {/* 1. Projected vs received */}
+      <div style={{ ...S.card, marginBottom: 16 }}>
+        <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 2 }}>Projected vs received income</div>
+        <div style={{ fontSize: 11, color: C.muted, marginBottom: 12 }}>Projected = weekly rate × full weeks since each car's first logged week</div>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10, marginBottom: 14 }}>
+          <div><div style={label}>Projected</div><div style={{ fontWeight: 800, fontSize: 18, fontFamily: "monospace" }}>{fmt(proj.projected)}</div></div>
+          <div><div style={label}>Received</div><div style={{ fontWeight: 800, fontSize: 18, fontFamily: "monospace", color: C.green }}>{fmt(proj.received)}</div></div>
+          <div><div style={label}>Gap</div><div style={{ fontWeight: 800, fontSize: 18, fontFamily: "monospace", color: C.red }}>{fmt(proj.projected - proj.received)}</div></div>
+        </div>
+        {proj.rows.map(r => (
+          <div key={r.car.id} style={{ borderLeft: `3px solid ${r.car.color}`, paddingLeft: 12, marginBottom: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, marginBottom: 4 }}>
+              <span style={{ fontWeight: 700, color: r.car.color }}>{r.car.name} <span style={{ color: C.muted, fontWeight: 500, fontSize: 11 }}>· {fmt(r.rate)}/wk × {r.weeksElapsed} wks</span></span>
+              <span style={{ fontFamily: "monospace", fontSize: 12 }}>{fmt(r.received)} <span style={{ color: C.muted }}>of {fmt(r.projected)}</span></span>
+            </div>
+            <div style={{ height: 6, background: C.border, borderRadius: 99, marginBottom: 6 }}>
+              <div style={{ height: 6, borderRadius: 99, width: Math.min(100, r.pct * 100) + "%", background: r.pct >= 0.95 ? C.green : r.pct >= 0.85 ? C.amber : C.red }} />
+            </div>
+            <div style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: 11, color: C.muted }}>
+              <span>{pctStr(r.pct)} collected</span>
+              {r.unpaid > 0 && <span style={{ color: C.red }}>Unpaid {fmt(r.unpaid)}</span>}
+              {r.short > 0 && <span style={{ color: C.amber }}>Short-paid {fmt(r.short)}</span>}
+              {r.missing > 0 && <span style={{ color: C.amber }}>Missing / not logged {fmt(r.missing)}</span>}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {/* 2. Profitability */}
+      <div style={{ fontWeight: 700, fontSize: 13, margin: "20px 0 8px" }}>Is each car profitable?</div>
+      {perCar.map(p => {
+        const verdict = p.margin >= 0.4 ? ["Healthy", C.green] : p.margin >= 0.2 ? ["Watch", C.amber] : ["Weak", C.red];
+        return (
+          <div key={p.car.id} style={{ ...S.card, marginBottom: 12, borderLeft: `4px solid ${p.car.color}` }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+              <div style={{ fontWeight: 700, color: p.car.color, fontSize: 14 }}>{p.car.name}</div>
+              <span style={{ background: verdict[1] + "22", color: verdict[1], borderRadius: 99, padding: "2px 10px", fontSize: 11, fontWeight: 700 }}>{verdict[0]} · {pctStr(p.margin)} margin</span>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px 14px", marginBottom: 12 }}>
+              <div><div style={label}>Net profit</div><div style={{ fontWeight: 800, fontSize: 16, fontFamily: "monospace", color: p.net >= 0 ? C.green : C.red }}>{money(p.net)}</div></div>
+              <div><div style={label}>Net / week</div><div style={{ fontWeight: 700, fontSize: 16, fontFamily: "monospace" }}>{money(p.netPerWeek)}</div></div>
+              <div><div style={label}>Running cost / week</div><div style={{ fontWeight: 600, fontSize: 13, fontFamily: "monospace" }}>{fmt(p.costPerWeek)} <span style={{ color: C.muted, fontSize: 11 }}>vs {fmt(p.rate)} rate</span></div></div>
+              <div><div style={label}>Cost per km</div><div style={{ fontWeight: 600, fontSize: 13, fontFamily: "monospace" }}>{fmtRate(p.costPerKm)}</div></div>
+              <div><div style={label}>Repairs / 1,000 km</div><div style={{ fontWeight: 600, fontSize: 13, fontFamily: "monospace" }}>{fmt(p.repairPer1000)}</div></div>
+              <div><div style={label}>Damage incidents</div><div style={{ fontWeight: 600, fontSize: 13 }}>{p.incidents}{p.insurerPaid > 0 && <span style={{ color: C.green, fontSize: 11 }}> · {p.insurerPaid} insurer-paid ({fmt(p.insurerPaidAmt)})</span>}</div></div>
+            </div>
+            <div style={{ ...label, marginBottom: 6 }}>Where the money went</div>
+            {Object.entries(p.buckets).sort((a, b) => b[1] - a[1]).map(([b, amt]) => (
+              <div key={b} style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4, fontSize: 11 }}>
+                <span style={{ width: 92, color: C.muted }}>{b}</span>
+                <div style={{ flex: 1, height: 6, background: C.border, borderRadius: 99 }}>
+                  <div style={{ height: 6, borderRadius: 99, width: (p.totalCosts ? (amt / p.totalCosts) * 100 : 0) + "%", background: bucketColors[b] || C.muted }} />
+                </div>
+                <span style={{ width: 64, textAlign: "right", fontFamily: "monospace" }}>{fmt(amt)}</span>
+              </div>
+            ))}
+          </div>
+        );
+      })}
+      <div style={{ fontSize: 10, color: C.muted, marginBottom: 8 }}>Costs are auto-grouped from your category and notes. Fuel and depreciation aren't tracked, so true profit is somewhat lower.</div>
+
+      {/* 3. Look-ahead */}
+      <div style={{ fontWeight: 700, fontSize: 13, margin: "20px 0 8px" }}>Next {HORIZON} weeks — projected income vs likely costs</div>
+      <div style={{ ...S.card, marginBottom: 12 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px 14px" }}>
+          <div><div style={label}>Projected income</div><div style={{ fontWeight: 800, fontSize: 16, fontFamily: "monospace", color: C.green }}>{fmt(fcIncome)}</div></div>
+          <div><div style={label}>Planned costs</div><div style={{ fontWeight: 800, fontSize: 16, fontFamily: "monospace", color: C.amber }}>{fmt(fcPlanned)}</div></div>
+          <div><div style={label}>Repair buffer</div><div style={{ fontWeight: 700, fontSize: 14, fontFamily: "monospace", color: C.muted }}>{fmt(fcBuffer)}</div></div>
+          <div><div style={label}>Projected net</div><div style={{ fontWeight: 800, fontSize: 16, fontFamily: "monospace", color: fcIncome - fcPlanned - fcBuffer >= 0 ? C.green : C.red }}>{money(fcIncome - fcPlanned - fcBuffer)}</div></div>
+        </div>
+        {heaviest && heaviest.planned > 0 && <div style={{ fontSize: 11, color: C.muted, marginTop: 10 }}>Heaviest week: {shortDate(heaviest.start)}–{shortDate(heaviest.end)} with {fmt(heaviest.planned)} due. Repair buffer = what repairs have averaged per week so far.</div>}
+      </div>
+      {forecast.map(b => (
+        <div key={b.start} style={{ ...S.card, marginBottom: 8, padding: "10px 12px", borderLeft: `3px solid ${b.planned > 0 ? C.amber : C.border}` }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", fontSize: 12 }}>
+            <span style={{ fontWeight: 700 }}>{shortDate(b.start)} – {shortDate(b.end)}{b.start === mondayOf(t) && <span style={{ color: C.cyan, fontSize: 10, marginLeft: 6 }}>THIS WEEK</span>}</span>
+            <span style={{ fontFamily: "monospace", fontWeight: 700, color: b.net >= 0 ? C.green : C.red }}>{money(b.net)} net</span>
+          </div>
+          <div style={{ fontSize: 11, color: C.muted, marginTop: 2 }}>Income {fmt(b.income)}{b.planned > 0 ? " · planned −" + fmt(b.planned) : ""} · buffer −{fmt(b.buffer)}</div>
+          {b.items.map((i, idx) => {
+            const col = i.kind === "insurance" ? C.amber : i.kind === "service" ? C.cyan : C.purple;
+            return (
+              <div key={idx} style={{ display: "flex", justifyContent: "space-between", fontSize: 11, marginTop: 4, color: col }}>
+                <span>{i.kind === "insurance" ? "🛡️" : i.kind === "service" ? "🔧" : "📋"} {i.label}{i.overdue && <b style={{ color: C.red }}> · overdue</b>}</span>
+                <span style={{ fontFamily: "monospace" }}>{i.amount != null ? "~" + fmt(i.amount) : "amount TBC"}</span>
+              </div>
+            );
+          })}
+        </div>
+      ))}
+      <div style={{ fontSize: 10, color: C.muted, marginTop: 4 }}>Insurance repeats each term at the last premium; services are timed from recent weekly km and priced at your average past service. Estimates only.</div>
     </div>
   );
 }
@@ -3216,6 +3487,7 @@ function AppInner({ session }) {
     { id: "weekly", label: cfg.incomeTab },
     { id: "costs", label: "Costs" },
     { id: "cash", label: "Cash" },
+    { id: "analytics", label: "Insights" },
     { id: "compliance", label: "Docs" },
     { id: "incidents", label: "Issues" },
     { id: "cars", label: cfg.vehiclesLabel, icon: cfg.icon },
@@ -3241,7 +3513,7 @@ function AppInner({ session }) {
       {/* Bottom tab bar — primary navigation */}
       <nav style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: C.surface + "f0", backdropFilter: "blur(16px)", WebkitBackdropFilter: "blur(16px)", borderTop: "1px solid " + C.border, display: "flex", zIndex: 99, height: 58, alignItems: "stretch", overflowX: "auto", overflowY: "hidden", scrollbarWidth: "none", WebkitOverflowScrolling: "touch" }}>
         {nav.map(n => {
-          const icons = { dashboard: "◈", weekly: "📅", costs: "💸", cash: "💵", compliance: "🛡️", incidents: "🔧" };
+          const icons = { dashboard: "◈", weekly: "📅", costs: "💸", cash: "💵", analytics: "📈", compliance: "🛡️", incidents: "🔧" };
           const icon = n.icon || icons[n.id] || "●";
           const active = view === n.id;
           return (
@@ -3256,6 +3528,10 @@ function AppInner({ session }) {
 
       {view === "dashboard" && (
         <Dashboard cars={cars} weeks={weeks} costs={allCosts} incidents={incidents} docs={docs} movements={movements} allAlerts={allAlerts} docAlerts={docAlerts} paymentAlerts={paymentAlerts} missingWeekAlerts={missingWeekAlerts} carName={carName} setView={setView} sector={sector} />
+      )}
+
+      {view === "analytics" && (
+        <Analytics cars={cars} weeks={weeks} costs={allCosts} incidents={incidents} docs={docs} setView={setView} />
       )}
 
       {view === "weekly" && (
